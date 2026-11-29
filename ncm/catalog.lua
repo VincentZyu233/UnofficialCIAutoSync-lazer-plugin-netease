@@ -41,6 +41,11 @@ local function account_id()
   return store.user.id
 end
 
+local function track_id_at(value)
+  local raw = type(value) == "table" and value.id or value
+  return models.number(raw, 0)
+end
+
 -- Song details are fetched in chunks: one request for a 5000-track playlist
 -- would exceed the host's 2 MB request budget and its 8 MB response budget.
 local function detail_chunk(ids)
@@ -49,7 +54,11 @@ local function detail_chunk(ids)
     spec[#spec + 1] = { id = models.number(ids[index], 0) }
   end
   if #spec == 0 then return {} end
-  local body = transport.request("/api/v3/song/detail", { c = host.json_encode(spec) }, "weapi")
+  -- The desktop client resolves playlist/chart tracks through the eapi
+  -- gateway. The legacy /weapi/v3/song/detail surface now answers 200 with an
+  -- empty body, which made every playlist page fail JSON decoding even though
+  -- the playlist detail request itself succeeded.
+  local body = transport.request("/api/v3/song/detail", { c = host.json_encode(spec) }, "eapi")
   return models.list(body.songs)
 end
 
@@ -250,14 +259,12 @@ local function playlist_detail(id, count)
   entry.at = now
   entry.playlist = value
   entry.count = models.number(value.trackCount, 0)
-  local ids = {}
+  -- Keep the service's `trackIds` array as-is. A large playlist can carry
+  -- thousands of entries; converting every one of them to a number in Lua is
+  -- what exhausted the interpreter budget before the first page could load.
+  -- Pages only read the small window they need below.
   local raw = models.list(value.trackIds)
-  for index = 1, #raw do
-    local item = raw[index]
-    local track_id = type(item) == "table" and item.id or item
-    if track_id ~= nil then ids[#ids + 1] = models.number(track_id, 0) end
-  end
-  if #ids > 0 then entry.track_ids = ids end
+  if #raw > 0 then entry.track_ids = raw end
   if type(value.tracks) == "table" and #value.tracks > 0 then entry.tracks = value.tracks end
   return entry
 end
@@ -285,7 +292,17 @@ function M.playlist_songs(id, limit, offset)
     ids = entry.track_ids
   end
   if ids ~= nil and #ids > 0 then
-    return song_details(models.window(ids, take + 1, skip))
+    -- Slice before converting to numbers. `trackIds` may be a 10k-entry array;
+    -- mapping the whole thing here would trip the Lua instruction limit even
+    -- though the requested page is only a few hundred rows.
+    local page = {}
+    local last = skip + take + 1
+    if last > #ids then last = #ids end
+    for position = skip + 1, last do
+      local track_id = track_id_at(ids[position])
+      if track_id > 0 then page[#page + 1] = track_id end
+    end
+    return song_details(page)
   end
   local tracks = entry ~= nil and entry.tracks or {}
   return models.map_rows(models.window(tracks, take + 1, skip), models.song)
@@ -364,11 +381,11 @@ function M.remove_from_playlist(id, indexes)
   local removals = {}
   local seen = {}
   for index = 1, #positions do
-    local track_id = ids[positions[index] + 1]
-    if track_id == nil then error("playlist position out of range", 0) end
+    local track_id = track_id_at(ids[positions[index] + 1])
+    if track_id <= 0 then error("playlist position out of range", 0) end
     local occurrences = 0
     for position = 1, #ids do
-      if ids[position] == track_id then occurrences = occurrences + 1 end
+      if track_id_at(ids[position]) == track_id then occurrences = occurrences + 1 end
     end
     if occurrences > 1 then error("playlist has duplicate tracks at that position", 0) end
     if not seen[track_id] then
@@ -509,6 +526,8 @@ function M.lyrics(id)
   local yrc = lyric_text(body.yrc)
   local translation = lyric_text(body.tlyric)
   local word_translation = lyric_text(body.ytlrc)
+  local romanization = lyric_text(body.rlyric)
+  local word_romanization = lyric_text(body.yromalrc)
   if body.pureMusic == true or body.nolyric == true then return {} end
   if lrc == "" and yrc == "" then
     local ok, fallback = pcall(transport.request, "/api/song/lyric", {
@@ -520,6 +539,8 @@ function M.lyrics(id)
       yrc = lyric_text(fallback.yrc)
       translation = lyric_text(fallback.tlyric)
       word_translation = lyric_text(fallback.ytlrc)
+      romanization = lyric_text(fallback.rlyric)
+      word_romanization = lyric_text(fallback.yromalrc)
     end
   end
   -- A missing lyric that is not flagged as instrumental stays retryable: the
@@ -532,6 +553,8 @@ function M.lyrics(id)
   if word_translation ~= "" and word_translation ~= translation then
     entry.wordTranslation = word_translation
   end
+  if romanization ~= "" then entry.romanization = romanization end
+  if word_romanization ~= "" then entry.wordRomanization = word_romanization end
   return { entry }
 end
 
