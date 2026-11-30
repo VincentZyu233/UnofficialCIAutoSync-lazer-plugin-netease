@@ -189,6 +189,50 @@ function M.song(value)
   }
 end
 
+-- Page-shaped song mapping for large playlist/like pages. It deliberately
+-- keeps the client-facing fields but avoids constructing the full artist
+-- object (and its image/description) for every row. `M.song` remains the
+-- detailed mapper used by song/album/search operations.
+function M.song_compact(value)
+  if type(value) ~= "table" then value = {} end
+  local album = type(value.al) == "table" and value.al or value.album
+  if type(album) ~= "table" then album = {} end
+  local raw_artists = type(value.ar) == "table" and value.ar or value.artists
+  local artists = {}
+  if type(raw_artists) == "table" then
+    for index = 1, #raw_artists do
+      local artist = raw_artists[index]
+      if type(artist) == "table" then
+        artists[#artists + 1] = {
+          id = M.text(artist.id),
+          name = M.text(artist.name),
+        }
+      end
+    end
+  end
+  if #artists == 0 and value.artistName ~= nil then
+    artists[1] = { id = "", name = M.text(value.artistName) }
+  end
+  local cover = M.image(album.picUrl or album.coverUrl or album.blurPicUrl)
+  if cover == nil then cover = M.image(value.coverUrl) end
+  local translated = nil
+  if type(value.tns) == "table" and #value.tns > 0 then
+    translated = translated_title(value)
+  end
+  local album_id = M.number(album.id, 0)
+  return {
+    id = M.text(value.id),
+    title = M.text(value.name or value.title),
+    artists = artists,
+    albumId = album_id > 0 and tostring(album_id) or nil,
+    albumName = M.text(album.name),
+    coverUrl = cover,
+    durationMs = M.number(value.dt or value.duration or value.durationMs, 0),
+    translatedTitle = translated,
+    starred = value.starred == true,
+  }
+end
+
 -- Milliseconds to the calendar year, without an `os` library and without
 -- assuming leap years: the average Gregorian year is 365.2425 days.
 local function year_of(milliseconds)
