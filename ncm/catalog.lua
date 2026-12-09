@@ -15,12 +15,20 @@ local M = {}
 local favorites = { ids = nil, at = 0 }
 local albums = {}
 local playlists = {}
+-- The account playlist list is different from the per-playlist detail cache:
+-- one call can return the whole library. Keep it briefly so paging only maps
+-- the requested rows instead of re-parsing every entry for each page.
+local library_playlists = { rows = nil, owner = nil, at = 0 }
+local LIBRARY_PLAYLISTS_TTL = 180000
 
 store.on_reset(function()
   favorites.ids = nil
   favorites.at = 0
   albums = {}
   playlists = {}
+  library_playlists.rows = nil
+  library_playlists.owner = nil
+  library_playlists.at = 0
 end)
 
 local function page_size(limit, fallback)
@@ -36,9 +44,20 @@ local function page_offset(offset)
   return value
 end
 
+local function forget_library_playlists()
+  library_playlists.rows = nil
+  library_playlists.owner = nil
+  library_playlists.at = 0
+end
+
 local function account_id()
   if store.user == nil then return nil end
   return store.user.id
+end
+
+local function track_id_at(value)
+  local raw = type(value) == "table" and value.id or value
+  return models.number(raw, 0)
 end
 
 -- Song details are fetched in chunks: one request for a 5000-track playlist
@@ -49,13 +68,17 @@ local function detail_chunk(ids)
     spec[#spec + 1] = { id = models.number(ids[index], 0) }
   end
   if #spec == 0 then return {} end
-  local body = transport.request("/api/v3/song/detail", { c = host.json_encode(spec) }, "weapi")
+  -- The desktop client resolves playlist/chart tracks through the eapi
+  -- gateway. The legacy /weapi/v3/song/detail surface now answers 200 with an
+  -- empty body, which made every playlist page fail JSON decoding even though
+  -- the playlist detail request itself succeeded.
+  local body = transport.request("/api/v3/song/detail", { c = host.json_encode(spec) }, "eapi")
   return models.list(body.songs)
 end
 
 -- Returns mapped songs in the requested order; the service answers in its own
 -- order and may omit tracks that no longer exist.
-local function song_details(ids)
+local function song_details(ids, compact)
   local total = #ids
   if total == 0 then return {} end
   local by_id = {}
@@ -79,7 +102,9 @@ local function song_details(ids)
   local out = {}
   for position = 1, total do
     local value = by_id[models.text(ids[position])]
-    if value ~= nil then out[#out + 1] = models.song(value) end
+    if value ~= nil then
+      out[#out + 1] = compact and models.song_compact(value) or models.song(value)
+    end
   end
   return out
 end
@@ -217,11 +242,29 @@ function M.playlists(limit, offset)
   local user = account.require_user()
   local take = page_size(limit, 30)
   local skip = page_offset(offset)
-  local body = transport.request("/api/user/playlist", {
-    uid = models.number(user.id, 0), limit = take + 1, offset = skip, includeVideo = true,
-  }, "weapi")
   local owner = user.id
-  return models.map_rows(models.list(body.playlist), function(value)
+  local now = host.now()
+  local rows = library_playlists.rows
+  if rows == nil or library_playlists.owner ~= owner
+      or now - library_playlists.at >= LIBRARY_PLAYLISTS_TTL then
+    local body = transport.request("/api/user/playlist", {
+      uid = models.number(user.id, 0), limit = take + 1, offset = skip, includeVideo = true,
+    }, "weapi")
+    rows = models.list(body.playlist)
+    library_playlists.rows = rows
+    library_playlists.owner = owner
+    library_playlists.at = now
+  end
+  -- The service may answer with the whole library even when `limit` is small.
+  -- Map only this page so a 1700-entry library cannot exhaust the interpreter
+  -- budget before the first page is painted.
+  local window = {}
+  local last = skip + take + 1
+  if last > #rows then last = #rows end
+  for index = skip + 1, last do
+    window[#window + 1] = rows[index]
+  end
+  return models.map_rows(window, function(value)
     return models.playlist(value, owner)
   end)
 end
@@ -250,14 +293,12 @@ local function playlist_detail(id, count)
   entry.at = now
   entry.playlist = value
   entry.count = models.number(value.trackCount, 0)
-  local ids = {}
+  -- Keep the service's `trackIds` array as-is. A large playlist can carry
+  -- thousands of entries; converting every one of them to a number in Lua is
+  -- what exhausted the interpreter budget before the first page could load.
+  -- Pages only read the small window they need below.
   local raw = models.list(value.trackIds)
-  for index = 1, #raw do
-    local item = raw[index]
-    local track_id = type(item) == "table" and item.id or item
-    if track_id ~= nil then ids[#ids + 1] = models.number(track_id, 0) end
-  end
-  if #ids > 0 then entry.track_ids = ids end
+  if #raw > 0 then entry.track_ids = raw end
   if type(value.tracks) == "table" and #value.tracks > 0 then entry.tracks = value.tracks end
   return entry
 end
@@ -285,7 +326,17 @@ function M.playlist_songs(id, limit, offset)
     ids = entry.track_ids
   end
   if ids ~= nil and #ids > 0 then
-    return song_details(models.window(ids, take + 1, skip))
+    -- Slice before converting to numbers. `trackIds` may be a 10k-entry array;
+    -- mapping the whole thing here would trip the Lua instruction limit even
+    -- though the requested page is only a few hundred rows.
+    local page = {}
+    local last = skip + take + 1
+    if last > #ids then last = #ids end
+    for position = skip + 1, last do
+      local track_id = track_id_at(ids[position])
+      if track_id > 0 then page[#page + 1] = track_id end
+    end
+    return song_details(page, true)
   end
   local tracks = entry ~= nil and entry.tracks or {}
   return models.map_rows(models.window(tracks, take + 1, skip), models.song)
@@ -293,6 +344,7 @@ end
 
 function M.create_playlist(name, is_public)
   local user = account.require_user()
+  forget_library_playlists()
   local title = models.trim(name)
   if title == "" then error("Gateway code 70", 0) end
   if string.len(title) > 40 then title = string.sub(title, 1, 40) end
@@ -323,6 +375,7 @@ end
 function M.add_to_playlist(id, songs)
   local playlist_id = models.number(id, 0)
   if playlist_id <= 0 then error("Gateway code 70", 0) end
+  forget_library_playlists()
   local values = models.list(songs)
   local ids = {}
   for index = 1, #values do
@@ -343,6 +396,7 @@ end
 function M.remove_from_playlist(id, indexes)
   local playlist_id = models.number(id, 0)
   if playlist_id <= 0 then error("Gateway code 70", 0) end
+  forget_library_playlists()
   local values = models.list(indexes)
   local positions = {}
   for index = 1, #values do
@@ -364,11 +418,11 @@ function M.remove_from_playlist(id, indexes)
   local removals = {}
   local seen = {}
   for index = 1, #positions do
-    local track_id = ids[positions[index] + 1]
-    if track_id == nil then error("playlist position out of range", 0) end
+    local track_id = track_id_at(ids[positions[index] + 1])
+    if track_id <= 0 then error("playlist position out of range", 0) end
     local occurrences = 0
     for position = 1, #ids do
-      if ids[position] == track_id then occurrences = occurrences + 1 end
+      if track_id_at(ids[position]) == track_id then occurrences = occurrences + 1 end
     end
     if occurrences > 1 then error("playlist has duplicate tracks at that position", 0) end
     if not seen[track_id] then
@@ -383,27 +437,70 @@ function M.remove_from_playlist(id, indexes)
   return true
 end
 
+-- Fallback for accounts whose like list is too large for the like/get route.
+-- The private "liked music" playlist (specialType 5) carries the same order in
+-- its trackIds array.
+local function liked_ids_via_playlist(user)
+  local body = transport.request("/api/user/playlist", {
+    uid = models.number(user.id, 0), limit = 1000, offset = 0, includeVideo = true,
+  }, "eapi")
+  local lists = models.list(body.playlist)
+  for index = 1, #lists do
+    local item = lists[index]
+    if type(item) == "table" and models.number(item.specialType, 0) == 5 then
+      local detail = transport.request("/api/v6/playlist/detail", {
+        id = models.number(item.id, 0), n = 1, s = 8,
+      }, "eapi")
+      local playlist = type(detail.playlist) == "table" and detail.playlist or nil
+      if playlist ~= nil then
+        local raw = models.list(playlist.trackIds)
+        if #raw > 0 then return raw end
+      end
+    end
+  end
+  return {}
+end
+
+-- Keep the service's raw id list (numbers or `{id=...}` entries). Converting a
+-- 5000+ entry list during every refresh is what tripped the interpreter
+-- budget; only the requested page is converted below.
 local function liked_ids(user)
   local now = host.now()
   if favorites.ids ~= nil and now - favorites.at < config.favorites_ttl then
     return favorites.ids
   end
-  local body = transport.request("/api/song/like/get", { uid = models.number(user.id, 0) }, "eapi")
-  local raw = models.list(body.ids)
-  local ids = {}
-  for index = 1, #raw do
-    ids[#ids + 1] = models.number(raw[index], 0)
+  local ok, raw = pcall(function()
+    local body = transport.request("/api/song/like/get", {
+      uid = models.number(user.id, 0),
+    }, "eapi")
+    return models.list(body.ids)
+  end)
+  if not ok or raw == nil or #raw == 0 then
+    local fallback_ok, fallback = pcall(liked_ids_via_playlist, user)
+    if fallback_ok and type(fallback) == "table" then
+      raw = fallback
+    else
+      raw = {}
+    end
   end
-  favorites.ids = ids
+  favorites.ids = raw
   favorites.at = now
-  return ids
+  return raw
 end
 
 function M.favorites(limit, offset)
   local user = account.require_user()
   local take = page_size(limit, 100)
   local skip = page_offset(offset)
-  local songs = song_details(models.window(liked_ids(user), take + 1, skip))
+  local ids = liked_ids(user)
+  local window = {}
+  local last = skip + take + 1
+  if last > #ids then last = #ids end
+  for index = skip + 1, last do
+    local value = track_id_at(ids[index])
+    if value > 0 then window[#window + 1] = value end
+  end
+  local songs = song_details(window, true)
   for index = 1, #songs do songs[index].starred = true end
   return songs
 end
@@ -509,6 +606,8 @@ function M.lyrics(id)
   local yrc = lyric_text(body.yrc)
   local translation = lyric_text(body.tlyric)
   local word_translation = lyric_text(body.ytlrc)
+  local romanization = lyric_text(body.rlyric)
+  local word_romanization = lyric_text(body.yromalrc)
   if body.pureMusic == true or body.nolyric == true then return {} end
   if lrc == "" and yrc == "" then
     local ok, fallback = pcall(transport.request, "/api/song/lyric", {
@@ -520,6 +619,8 @@ function M.lyrics(id)
       yrc = lyric_text(fallback.yrc)
       translation = lyric_text(fallback.tlyric)
       word_translation = lyric_text(fallback.ytlrc)
+      romanization = lyric_text(fallback.rlyric)
+      word_romanization = lyric_text(fallback.yromalrc)
     end
   end
   -- A missing lyric that is not flagged as instrumental stays retryable: the
@@ -532,6 +633,8 @@ function M.lyrics(id)
   if word_translation ~= "" and word_translation ~= translation then
     entry.wordTranslation = word_translation
   end
+  if romanization ~= "" then entry.romanization = romanization end
+  if word_romanization ~= "" then entry.wordRomanization = word_romanization end
   return { entry }
 end
 
